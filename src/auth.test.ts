@@ -487,3 +487,56 @@ describe("cachedTokenReader", () => {
     }
   });
 });
+
+describe("credentialsFingerprint", () => {
+  const setup = async () => {
+    const dir = await tmp();
+    await writeCredentials(dir);
+    const a = await freshAuth(dir);
+    await a.saveAccountTokens("amy@example.com", { refresh_token: "a", scope: "s" });
+    return { dir, a, before: await a.credentialsFingerprint() };
+  };
+
+  it("is stable when nothing changes", async () => {
+    const { a, before } = await setup();
+    expect(await a.credentialsFingerprint()).toBe(before);
+  });
+
+  it("ignores access-token refreshes and bearer-token rotation", async () => {
+    const { a, before } = await setup();
+    await a.saveAccountTokens("amy@example.com", { refresh_token: "a", scope: "s", access_token: "fresh", expiry_date: 1 });
+    await a.writeAccountToken("amy@example.com", "rotated");
+    expect(await a.credentialsFingerprint()).toBe(before);
+  });
+
+  it("changes when an account is added or removed", async () => {
+    const { a, before } = await setup();
+    await a.saveAccountTokens("bob@example.com", { refresh_token: "b" });
+    const added = await a.credentialsFingerprint();
+    expect(added).not.toBe(before);
+    await a.removeAccount("bob@example.com");
+    expect(await a.credentialsFingerprint()).toBe(before);
+  });
+
+  it("changes when an account is re-authorized or its scopes change", async () => {
+    const { a, before } = await setup();
+    await a.saveAccountTokens("amy@example.com", { refresh_token: "a2", scope: "s" });
+    expect(await a.credentialsFingerprint()).not.toBe(before);
+    await a.saveAccountTokens("amy@example.com", { refresh_token: "a", scope: "s more" });
+    expect(await a.credentialsFingerprint()).not.toBe(before);
+  });
+
+  it("changes when the OAuth client is replaced", async () => {
+    const { dir, a, before } = await setup();
+    await writeFile(path.join(dir, "credentials.json"), JSON.stringify({ installed: { client_id: "id2", client_secret: "s2" } }));
+    expect(await a.credentialsFingerprint()).not.toBe(before);
+  });
+
+  it("changes when corrupt stored credentials are repaired", async () => {
+    const { a } = await setup();
+    await writeFile(a.accountPath("amy@example.com"), "{not json");
+    const corrupt = await a.credentialsFingerprint();
+    await a.saveAccountTokens("amy@example.com", { refresh_token: "a", scope: "s" });
+    expect(await a.credentialsFingerprint()).not.toBe(corrupt);
+  });
+});

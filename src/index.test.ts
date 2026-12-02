@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { gmail_v1 } from "googleapis";
-import { authenticate, createRequestHandler, type HandlerOptions } from "./index.js";
+import { authenticate, createRequestHandler, reloadInterval, watchCredentials, type HandlerOptions } from "./index.js";
 
 const gmail = (marker: string) => ({ users: { settings: {} }, marker }) as unknown as gmail_v1.Gmail;
 const AMY = "amy-token";
@@ -234,5 +234,88 @@ describe("request routing", () => {
     } finally {
       server.close();
     }
+  });
+});
+
+describe("watchCredentials", () => {
+  const silence = () => vi.spyOn(console, "error").mockImplementation(() => {});
+
+  it("calls onChange only when the fingerprint moves, once per change", async () => {
+    let value = "a";
+    const onChange = vi.fn(async () => {});
+    const w = watchCredentials({ initial: "a", intervalMs: 60_000, fingerprint: async () => value, onChange });
+    await w.poll();
+    expect(onChange).not.toHaveBeenCalled();
+    value = "b";
+    await w.poll();
+    await w.poll();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    w.stop();
+  });
+
+  it("retries a change whose reload failed on the next poll", async () => {
+    const log = silence();
+    const onChange = vi.fn().mockRejectedValueOnce(new Error("keyring locked")).mockResolvedValue(undefined);
+    const w = watchCredentials({ initial: "a", intervalMs: 60_000, fingerprint: async () => "b", onChange });
+    await w.poll();
+    await w.poll();
+    await w.poll();
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalled();
+    w.stop();
+    log.mockRestore();
+  });
+
+  it("survives a fingerprint that throws", async () => {
+    const log = silence();
+    const onChange = vi.fn(async () => {});
+    const w = watchCredentials({ initial: "a", intervalMs: 60_000, fingerprint: async () => { throw new Error("x"); }, onChange });
+    await expect(w.poll()).resolves.toBeUndefined();
+    expect(onChange).not.toHaveBeenCalled();
+    w.stop();
+    log.mockRestore();
+  });
+
+  it("never overlaps polls", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const onChange = vi.fn(() => gate);
+    const w = watchCredentials({ initial: "a", intervalMs: 60_000, fingerprint: async () => "b", onChange });
+    const first = w.poll();
+    await w.poll();
+    release();
+    await first;
+    expect(onChange).toHaveBeenCalledTimes(1);
+    w.stop();
+  });
+});
+
+describe("reloadInterval", () => {
+  it("defaults to 5000, honors 0, and rejects junk", () => {
+    expect(reloadInterval(undefined)).toBe(5000);
+    expect(reloadInterval("0")).toBe(0);
+    expect(reloadInterval("250")).toBe(250);
+    expect(reloadInterval("nope")).toBe(5000);
+    expect(reloadInterval("-1")).toBe(5000);
+  });
+});
+
+describe("closeAll", () => {
+  it("ends every open session so its id 404s", async () => {
+    const server = createServer();
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const sessions: NonNullable<HandlerOptions["sessions"]> = new Map();
+    const { handler, closeAll } = createRequestHandler({ accounts, host: "127.0.0.1", port, sessions });
+    server.on("request", handler);
+    const local = `http://127.0.0.1:${port}`;
+    const sid = await openSessionAt(local, AMY);
+    expect(sessions.size).toBe(1);
+    closeAll();
+    expect(sessions.size).toBe(0);
+    const res = await fetch(`${local}/mcp`, { method: "POST", headers: { ...as(AMY), "mcp-session-id": sid },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) });
+    expect(res.status).toBe(404);
+    server.close();
   });
 });

@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { google, type Auth, type gmail_v1 } from "googleapis";
 import { assertValidAccount, CLIENT_KEY, fileStore, resolveStore, type SecretStore } from "./secret-store.js";
@@ -148,6 +148,35 @@ export const cachedTokenReader = (ttlMs?: number): ((email: string) => Promise<s
     cache.set(email, { value, expiresAt: now + ttl });
     return value;
   };
+};
+
+/** The parts of a stored OAuth grant that only change when someone re-authorizes. */
+const grantOf = (raw: string): string => {
+  try {
+    const { refresh_token, scope } = JSON.parse(raw) as Auth.Credentials;
+    return JSON.stringify([refresh_token ?? null, scope ?? null]);
+  } catch {
+    // Corrupt JSON still counts: replacing it with a good grant must trigger a reload.
+    return raw;
+  }
+};
+
+/**
+ * A digest of the credentials the server loads at startup: the OAuth client, the set of
+ * signed-in accounts, and each account's grant (refresh token and scopes). It changes when
+ * `gmail-mcp auth` adds, re-authorizes or removes an account, or the client is replaced.
+ * Deliberately excluded: access-token refreshes, which this server writes itself, and
+ * bearer tokens, which already take effect live via `cachedTokenReader`.
+ */
+export const credentialsFingerprint = async (): Promise<string> => {
+  const store = await readyStore();
+  const hash = createHash("sha256");
+  hash.update(`client\0${store.get(CLIENT_KEY) ?? ""}\0`);
+  for (const email of await listAccounts()) {
+    const raw = store.get(oauthKey(email));
+    hash.update(`${email}\0${raw === undefined ? "" : grantOf(raw)}\0`);
+  }
+  return hash.digest("hex");
 };
 
 /** The account's token, minting and persisting one when it has none. */

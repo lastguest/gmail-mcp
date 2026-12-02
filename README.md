@@ -82,7 +82,13 @@ gmail-mcp token <email> --rotate   # replace the token (existing clients must up
 gmail-mcp auth --remove <email>    # remove an account and its token
 ```
 
-Tokens are cached in memory for `GMAIL_MCP_TOKEN_CACHE_MS` (default `5000` ms), so a rotation takes effect within that window rather than necessarily on the very next call. **Adding a new account requires a server restart.**
+Tokens are cached in memory for `GMAIL_MCP_TOKEN_CACHE_MS` (default `5000` ms), so a rotation takes effect within that window rather than necessarily on the very next call.
+
+### Automatic restart on credential changes
+
+The running server watches its stored credentials and restarts itself in place when they change: adding an account with `gmail-mcp auth`, re-authorizing one, removing one with `gmail-mcp auth --remove`, or replacing the OAuth client. No manual restart is needed. The listening socket stays open; accounts are reloaded and every open MCP session is closed, so clients get `404 Session not found` and re-initialize.
+
+The keyring has no change notifications, so the server polls every `GMAIL_MCP_RELOAD_MS` (default `5000` ms; `0` disables). Access-token refreshes (which the server writes itself) and bearer-token rotations (already applied live, see above) do not trigger a restart. If a reload fails, for example because the keyring is locked, the server keeps serving the previous credentials and retries on the next poll.
 
 ## Running the server
 
@@ -101,6 +107,7 @@ It listens on `http://127.0.0.1:3016/mcp` by default. Override with:
 | `GMAIL_MCP_CREDENTIALS` | `~/.config/google-mcp/credentials.json` | OAuth client file (imported into the keyring, then deleted, on first run) |
 | `GMAIL_MCP_KEYRING` | `auto` | `auto` prefers the OS keyring, falling back to files with a warning; `file` forces `0600` files; `keyring` fails closed if unavailable; `memory` is test-only |
 | `GMAIL_MCP_TOKEN_CACHE_MS` | `5000` | Bearer-token cache TTL in ms; `0` reads through on every request |
+| `GMAIL_MCP_RELOAD_MS` | `5000` | How often to check stored credentials for changes and restart in place; `0` disables |
 | `GMAIL_MCP_TOKENS` | `~/.local/share/gmail-mcp/tokens.json` | Legacy single-account token (migrated on first run) |
 | `GMAIL_MCP_SEED_TOKENS` | `~/.local/share/google-mcp/tokens.json` | google-mcp refresh token to seed from |
 | `GMAIL_MCP_ACCOUNTS_DIR` | `~/.local/share/gmail-mcp/accounts` | File-fallback store (`<email>.json` credentials, `<email>.token` bearer tokens); also the migration source |

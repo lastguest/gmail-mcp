@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 — 2026-12-02
+
+### Added
+
+- The server restarts itself in place when its credentials change: an account added, re-authorized or removed, or the OAuth client replaced. It polls the store every `GMAIL_MCP_RELOAD_MS` (default `5000`, `0` disables), reloads accounts, and closes every open session so clients re-initialize. Adding an account no longer requires a manual restart. Access-token refreshes and bearer-token rotations do not trigger it.
+- `credentialsFingerprint()` in `auth.js`, and `watchCredentials()` / `reloadInterval()` in `index.js`. `createRequestHandler` now also returns `closeAll()`.
+
 ## 0.3.0 — 2026-09-13
 
 ### Added

@@ -6,7 +6,7 @@ import { realpathSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
-  authorize, cachedTokenReader, generateToken, listAccounts, loadAccounts, normalizeEmail,
+  authorize, cachedTokenReader, credentialsFingerprint, generateToken, listAccounts, loadAccounts, normalizeEmail,
   readAccountToken, removeAccount, unknownAccountError, writeAccountToken, type LoadedAccount,
 } from "./auth.js";
 import { registerTools } from "./tools.js";
@@ -166,7 +166,62 @@ export const createRequestHandler = ({
     }
   };
 
-  return { handler, sweep, allowedHosts };
+  /** Ends every session, so their clients re-initialize against whatever replaces this handler. */
+  const closeAll = () => {
+    for (const [id, s] of sessions) {
+      sessions.delete(id);
+      s.transport.close().catch((err) => console.error("gmail-mcp: failed to close session transport:", err));
+    }
+  };
+
+  return { handler, sweep, closeAll, allowedHosts };
+};
+
+export interface CredentialWatcherOptions {
+  /** A value that changes whenever the credentials do; see `credentialsFingerprint`. */
+  fingerprint: () => Promise<string>;
+  /** Called once per detected change. If it rejects, the change is retried on the next poll. */
+  onChange: () => Promise<void>;
+  /** The fingerprint the running server was loaded from. */
+  initial: string;
+  intervalMs: number;
+}
+
+/**
+ * Polls `fingerprint` (the keyring has no change notifications) and calls `onChange` when it
+ * differs from the last loaded value. Polls never overlap. Returns `poll` for tests and
+ * `stop` to end polling.
+ */
+export const watchCredentials = ({ fingerprint, onChange, initial, intervalMs }: CredentialWatcherOptions) => {
+  let loaded = initial;
+  let running = false;
+  const poll = async (): Promise<void> => {
+    if (running) {
+      return;
+    }
+    running = true;
+    try {
+      // Read before reloading: a change that lands mid-reload then differs on the next poll.
+      const next = await fingerprint();
+      if (next !== loaded) {
+        await onChange();
+        loaded = next;
+      }
+    } catch (err) {
+      console.error("gmail-mcp: credential reload failed; still serving the previous credentials:", err);
+    } finally {
+      running = false;
+    }
+  };
+  const timer = setInterval(() => void poll(), intervalMs);
+  timer.unref();
+  return { poll, stop: () => clearInterval(timer) };
+};
+
+/** `GMAIL_MCP_RELOAD_MS`, defaulting to 5000; 0 disables the watcher. */
+export const reloadInterval = (raw: string | undefined): number => {
+  const ms = Number(raw ?? 5000);
+  return Number.isFinite(ms) && ms >= 0 ? ms : 5000;
 };
 
 // All diagnostics go to stderr on purpose: only bearer tokens go to stdout, so
@@ -210,24 +265,48 @@ export const cli = async (argv: string[]): Promise<boolean> => {
 const main = async (): Promise<void> => {
   if (await cli(process.argv.slice(2))) return;
 
+  // Taken before loading, so a change that lands while loading is caught by the first poll.
+  const initial = await credentialsFingerprint();
   const loaded = await loadAccounts();
   if (!loaded) {
     console.error("No accounts. Run: gmail-mcp auth");
     process.exit(1);
   }
-  const { accounts } = loaded;
-  console.error(
-    `gmail-mcp accounts: ${[...accounts.keys()].join(", ")}. ` +
-      "Every /mcp request needs `Authorization: Bearer <token>`; print one with `gmail-mcp token <email>`."
-  );
+  const announce = (accounts: Map<string, LoadedAccount>): void =>
+    console.error(
+      `gmail-mcp accounts: ${[...accounts.keys()].join(", ") || "none"}. ` +
+        "Every /mcp request needs `Authorization: Bearer <token>`; print one with `gmail-mcp token <email>`."
+    );
+  announce(loaded.accounts);
 
   const host = process.env.GMAIL_MCP_HOST || "127.0.0.1";
   const port = Number(process.env.GMAIL_MCP_PORT || process.env.PORT || 3016);
-  const { handler, sweep } = createRequestHandler({ accounts, host, port, tokenFor: cachedTokenReader() });
-  setInterval(sweep, SESSION_IDLE_MS / 4).unref();
-  createServer(handler).listen(port, host, () =>
+  const build = (accounts: Map<string, LoadedAccount>) =>
+    createRequestHandler({ accounts, host, port, tokenFor: cachedTokenReader() });
+  let current = build(loaded.accounts);
+  setInterval(() => current.sweep(), SESSION_IDLE_MS / 4).unref();
+  createServer((req, res) => current.handler(req, res)).listen(port, host, () =>
     console.error(`gmail-mcp ${version} listening on http://${host}:${port}/mcp`)
   );
+
+  const intervalMs = reloadInterval(process.env.GMAIL_MCP_RELOAD_MS);
+  if (intervalMs > 0) {
+    // Restart in place: keep the listening socket, swap in freshly loaded accounts, and end
+    // every old session so clients re-initialize against the new credentials.
+    watchCredentials({
+      initial,
+      intervalMs,
+      fingerprint: credentialsFingerprint,
+      onChange: async () => {
+        console.error("gmail-mcp: credentials changed; restarting the server");
+        const next = (await loadAccounts())?.accounts ?? new Map<string, LoadedAccount>();
+        const previous = current;
+        current = build(next);
+        previous.closeAll();
+        announce(next);
+      },
+    });
+  }
 };
 
 // Only run when executed directly, so importing this module for its exports is side-effect free.
