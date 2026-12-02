@@ -205,8 +205,10 @@ describe("resolveStore", () => {
 // entries are never touched, and skipIf so a host without a store reports "skipped".
 const keyringAvailable = await (async (): Promise<boolean> => {
   try {
+    // Probe through keyringStore so the probe hits the same backend (Secret Service on
+    // Linux) as the test; a bare Entry would succeed against the kernel keyring instead.
     const native = (await import("@napi-rs/keyring")) as unknown as NativeKeyring;
-    new native.Entry("gmail-mcp-selftest", "probe").getPassword();
+    keyringStore(native, process.platform, "gmail-mcp-selftest").get("probe");
     return true;
   } catch {
     return false;
