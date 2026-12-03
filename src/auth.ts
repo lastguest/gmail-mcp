@@ -12,7 +12,7 @@ const dataDir = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "
 
 // Reuses google-mcp's OAuth client; override to point anywhere else.
 export const CREDENTIALS_PATH =
-  process.env.GMAIL_MCP_CREDENTIALS || path.join(configDir, "google-mcp", "credentials.json");
+  process.env.GMAIL_MCP_CREDENTIALS || path.join(configDir, "zero-gmail-mcp", "credentials.json");
 export const TOKEN_PATH =
   process.env.GMAIL_MCP_TOKENS || path.join(dataDir, "gmail-mcp", "tokens.json");
 // ponytail: seed from google-mcp's refresh token so the first run needs no browser.
@@ -21,7 +21,7 @@ export const SEED_TOKEN_PATH =
   process.env.GMAIL_MCP_SEED_TOKENS || path.join(dataDir, "google-mcp", "tokens.json");
 
 export const ACCOUNTS_DIR =
-  process.env.GMAIL_MCP_ACCOUNTS_DIR || path.join(dataDir, "gmail-mcp", "accounts");
+  process.env.GMAIL_MCP_ACCOUNTS_DIR || path.join(dataDir, "zero-gmail-mcp", "accounts");
 export const normalizeEmail = (email: string): string => {
   const v = email.trim().toLowerCase();
   assertValidAccount(v);
@@ -199,11 +199,23 @@ export const removeAccount = async (email: string): Promise<void> => {
 };
 
 // Full mailbox (needed for messages.delete / batchDelete / insert / import) plus settings.
-export const SCOPES = [
-  "https://mail.google.com/",
-  "https://www.googleapis.com/auth/gmail.settings.basic",
-  "https://www.googleapis.com/auth/gmail.settings.sharing",
-];
+export const SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"];
+
+export const allowedEmail = (): string => {
+  const email = process.env.GMAIL_MCP_ALLOWED_EMAIL;
+  if (!email?.trim()) throw new Error("GMAIL_MCP_ALLOWED_EMAIL is required");
+  return normalizeEmail(email);
+};
+
+export const assertReadonlyScope = (scopes: string[]): void => {
+  if (scopes.length !== 1 || scopes[0] !== SCOPES[0]) throw new Error("A dedicated gmail.readonly OAuth grant is required");
+};
+
+const verifyGrant = async (client: Auth.OAuth2Client): Promise<void> => {
+  const { token } = await client.getAccessToken();
+  if (!token) throw new Error("Missing OAuth access token");
+  assertReadonlyScope((await client.getTokenInfo(token)).scopes);
+};
 
 const AUTH_TIMEOUT_MS = 5 * 60_000;
 /** Budget for post-consent network calls (profile lookup, token exchange) before giving up. */
@@ -360,18 +372,21 @@ const migrateLegacy = async (
 /** Every stored account as a ready Gmail client plus its bearer token. Undefined when nothing is signed in. */
 export const loadAccounts = async ({
   profile = fetchProfileEmail,
-  legacyPaths = [TOKEN_PATH, SEED_TOKEN_PATH],
+  legacyPaths = [],
   gmailFor = (auth) => google.gmail({ version: "v1", auth }),
   profileTimeoutMs = PROFILE_TIMEOUT_MS,
 }: LoadAccountsOptions = {}): Promise<LoadedAccounts | undefined> => {
-  let emails = await listAccounts();
+  const expected = allowedEmail();
+  let emails = (await listAccounts()).filter((email) => email === expected);
   if (emails.length === 0) {
+    if (legacyPaths.length === 0) return undefined;
     const migrated = await migrateLegacy(legacyPaths, profile, profileTimeoutMs);
     if (!migrated) return undefined;
     if (migrated.file === TOKEN_PATH) {
       await fs.rm(migrated.file, { force: true });
       console.error(`gmail-mcp: removed legacy ${migrated.file}`);
     }
+    if (migrated.email !== expected) return undefined;
     emails = [migrated.email];
   }
   const accounts = new Map<string, LoadedAccount>();
@@ -379,6 +394,8 @@ export const loadAccounts = async ({
     try {
       const client = await createClient(undefined, (creds) => saveAccountTokens(email, creds));
       client.setCredentials((await readAccountTokens(email)) ?? {});
+      await verifyGrant(client);
+      if (normalizeEmail(await withTimeout(profile(client), profileTimeoutMs, "Profile lookup")) !== expected) throw new Error("OAuth mailbox does not match allowed account");
       const token = await ensureToken(email, (location) =>
         console.error(`gmail-mcp: generated a bearer token for ${email} in ${location}; print it with \`gmail-mcp token ${email}\``)
       );
@@ -409,6 +426,7 @@ export const authorize = async ({
   timeoutMs = AUTH_TIMEOUT_MS,
   profileTimeoutMs = PROFILE_TIMEOUT_MS,
 }: AuthorizeOptions = {}): Promise<{ email: string; token: string }> => {
+  const expected = allowedEmail();
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
@@ -455,6 +473,8 @@ export const authorize = async ({
       (msg) => `Signed in, but could not determine the account email (${msg}). Retry \`gmail-mcp auth\`.`,
       profileTimeoutMs
     );
+    if (email !== expected) throw new Error("OAuth mailbox does not match allowed account");
+    await verifyGrant(client);
     let token: string;
     try {
       await saveAccountTokens(email, tokens);
